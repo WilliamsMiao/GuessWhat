@@ -1,13 +1,18 @@
 /**
- * Strategy B: High-Odds Contrarian Sniper Bot
+ * Strategy B: High-Odds Contrarian Reversal Sniper Bot
  *
- * Role: Act as a "sniper" to capture extreme mispricings
- * Trigger conditions:
- *   1. External RSI shows oversold (<30) or overbought (>70) OR divergence signal
- *   2. Polymarket order book shows extreme pricing (<$0.10 or >$0.90)
+ * Core Philosophy: "以小博大，捕捉均值回归"
+ * - Focus on REVERSAL, not YES/NO labels
+ * - Only trade when price is extremely low (odds > 10:1)
+ * - Must have clear reversal signal (RSI oversold or divergence)
+ * - Only execute if expected value is positive
  *
- * Logic: Market panic/pr euphoria creates opportunity
- * Position size: Minimal (high risk/reward only)
+ * Expected Value Formula:
+ *   EV = (reversal_prob × profit) - ((1 - reversal_prob) × loss)
+ *
+ * Example: price = $0.05 (odds 19:1)
+ *   - If reversal_prob = 10%, EV = 0.10 × $0.95 - 0.90 × $0.05 = +$0.055 ✓
+ *   - Key: High odds mean even low probability reversals can be profitable
  */
 
 import { createLogger } from '../utils/logger.js';
@@ -16,78 +21,94 @@ import type {
   TechnicalIndicators,
   StrategySignal,
   OrderSide,
-  OrderAction,
 } from '../types/index.js';
-import { config } from '../config/index.js';
 
 const logger = createLogger('StrategyB_SniperBot');
 
-interface SniperConfig {
-  rsiOverbought: number;
-  rsiOversold: number;
-  extremePriceThreshold: number;
-  maxPositionSize: number;
+interface ReversalConfig {
+  maxPriceThreshold: number;   // Only trade when price < this (e.g., 0.10 = 10 cents)
+  rsiOversoldThreshold: number; // RSI below this = oversold (e.g., 30)
+  minExpectedValue: number;    // Only execute if EV > this (e.g., 0.001)
+  maxPositionSize: number;     // Always use minimal size for sniper bets
 }
 
-const DEFAULT_CONFIG: SniperConfig = {
-  rsiOverbought: 70,
-  rsiOversold: 30,
-  extremePriceThreshold: 0.10,  // Price below 10 cents or above 90 cents
-  maxPositionSize: 10,           // Minimal position size for sniper
+const DEFAULT_CONFIG: ReversalConfig = {
+  maxPriceThreshold: 0.10,     // Only trade when price < 10 cents
+  rsiOversoldThreshold: 30,    // RSI < 30 = oversold
+  minExpectedValue: 0.001,     // Small positive EV required
+  maxPositionSize: 10,         // Minimal position (high risk/reward)
 };
 
 export class StrategyB_SniperBot {
-  private config: SniperConfig;
+  private config: ReversalConfig;
 
-  constructor(config: Partial<SniperConfig> = {}) {
+  constructor(config: Partial<ReversalConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...config };
   }
 
   /**
-   * Evaluate if a sniper opportunity exists
+   * Evaluate if a reversal sniper opportunity exists
+   *
+   * Rules:
+   * 1. Price must be extremely low (< $0.10) - provides high odds
+   * 2. Must have reversal signal (RSI oversold OR divergence)
+   * 3. Expected value must be positive
    */
   evaluate(
     market: MarketState,
     indicators: TechnicalIndicators
   ): StrategySignal | null {
-    // Check for extreme pricing in order book
-    const extremeSignal = this.checkExtremePricing(market);
-    if (!extremeSignal) {
+    const price = market.currentPrice;
+
+    // Rule 1: Price must be extremely low for high odds
+    if (price >= this.config.maxPriceThreshold) {
       return null;
     }
 
-    // Check for technical indicator signal
-    const indicatorSignal = this.checkTechnicalSignal(indicators);
-    if (!indicatorSignal) {
+    // Rule 2: Must have reversal signal
+    const reversalSignal = this.checkReversalSignal(indicators);
+    if (!reversalSignal) {
       return null;
     }
 
-    // Both conditions must be met for a sniper signal
-    const { side, action } = extremeSignal;
-    const confidence = this.calculateConfidence(market, indicators, side);
+    // Estimate reversal probability based on indicators
+    const reversalProb = this.estimateReversalProbability(indicators, reversalSignal);
+
+    // Rule 3: Expected value must be positive
+    const expectedValue = this.calculateExpectedValue(price, reversalProb);
+    if (expectedValue <= this.config.minExpectedValue) {
+      logger.debug('EV too low, skipping', {
+        price,
+        reversalProb,
+        expectedValue,
+        minRequired: this.config.minExpectedValue,
+      });
+      return null;
+    }
 
     const size = this.calculateSize();
 
-    logger.info('Strategy B sniper signal generated', {
+    logger.info('Strategy B reversal signal generated', {
       marketId: market.marketId,
-      side,
-      action,
-      price: market.currentPrice,
+      price,
+      reversalProb: (reversalProb * 100).toFixed(1) + '%',
+      expectedValue: expectedValue.toFixed(4),
+      trigger: reversalSignal,
       size,
-      confidence,
-      rsi: indicators.rsi,
-      momentum: indicators.momentum,
-      divergence: indicators.divergence,
     });
 
+    // For Polymarket binary markets:
+    // When price is very low (e.g., $0.05), it means NO is priced high
+    // Buying at $0.05 means you're betting YES will happen (reversion)
+    // The side is always 'yes' when we're doing reversal strategy
     return {
       strategy: 'B',
-      action,
-      side,
-      price: market.currentPrice,
+      action: 'buy',
+      side: 'yes',  // We buy "yes" when price is low (reversal bet)
+      price,
       size,
-      reason: `Sniper: Extreme pricing (${market.currentPrice.toFixed(3)}) + ${indicatorSignal} (RSI=${indicators.rsi.toFixed(1)})`,
-      confidence,
+      reason: `Reversal: price=${price.toFixed(3)}, prob=${(reversalProb * 100).toFixed(1)}%, EV=${expectedValue.toFixed(4)}, trigger=${reversalSignal}`,
+      confidence: reversalProb,
       timestamp: Date.now(),
       marketId: market.marketId,
       conditionId: market.conditionId,
@@ -95,79 +116,80 @@ export class StrategyB_SniperBot {
   }
 
   /**
-   * Check if order book shows extreme pricing
+   * Check for reversal signals
+   * Returns the trigger type if found, null otherwise
    */
-  private checkExtremePricing(market: MarketState): { side: OrderSide; action: OrderAction } | null {
-    const price = market.currentPrice;
-
-    // Price below 10 cents = extremely cheap = potential buy (mean reversion)
-    if (price < this.config.extremePriceThreshold) {
-      return { side: 'yes', action: 'buy' };
+  private checkReversalSignal(indicators: TechnicalIndicators): string | null {
+    // RSI oversold + momentum turning positive = bullish reversal
+    if (indicators.rsi < this.config.rsiOversoldThreshold && indicators.momentum > 0) {
+      return 'rsi_oversold';
     }
 
-    // Price above 90 cents = extremely expensive = potential sell
-    if (price > (1 - this.config.extremePriceThreshold)) {
-      return { side: 'no', action: 'sell' };
-    }
-
-    return null;
-  }
-
-  /**
-   * Check if technical indicators suggest reversal
-   */
-  private checkTechnicalSignal(indicators: TechnicalIndicators): string | null {
-    // Oversold + rising = bullish reversal
-    if (indicators.rsi < this.config.rsiOversold && indicators.momentum > 0) {
-      return 'oversold_reversal';
-    }
-
-    // Overbought + falling = bearish reversal
-    if (indicators.rsi > this.config.rsiOverbought && indicators.momentum < 0) {
-      return 'overbought_reversal';
-    }
-
-    // Divergence is a strong signal regardless of RSI level
+    // Divergence is a strong reversal signal regardless of RSI
     if (indicators.divergence) {
       return 'divergence';
     }
 
+    // RSI deeply oversold even without momentum yet (contrarian bet)
+    if (indicators.rsi < 20) {
+      return 'deep_oversold';
+    }
+
     return null;
   }
 
   /**
-   * Calculate confidence based on multiple factors
-   * Strategy B has lower base confidence (high risk/reward)
+   * Estimate probability of reversal based on indicators
+   * Uses conservative estimates
    */
-  private calculateConfidence(
-    market: MarketState,
+  private estimateReversalProbability(
     indicators: TechnicalIndicators,
-    side: OrderSide
+    trigger: string
   ): number {
-    // Base confidence is lower for sniper strategy
-    let confidence = 0.15;
+    let prob = 0.10; // Base probability: 10%
 
-    // More extreme pricing = higher confidence
-    if (market.currentPrice < 0.05) {
-      confidence += 0.10;
-    } else if (market.currentPrice < 0.10) {
-      confidence += 0.05;
+    // RSI oversold adds probability
+    if (trigger === 'rsi_oversold') {
+      prob += 0.05; // +5% for RSI oversold + positive momentum
     }
 
-    // RSI extremity adds confidence
-    const rsiDistance = side === 'yes'
-      ? indicators.rsi - this.config.rsiOversold
-      : this.config.rsiOverbought - indicators.rsi;
+    // Deep oversold adds some probability
+    if (trigger === 'deep_oversold') {
+      prob += 0.03; // +3% for extreme oversold
+    }
 
-    confidence += Math.min(0.10, Math.abs(rsiDistance) / 100);
-
-    // Divergence is a strong confirmation
+    // Divergence is a strong signal
     if (indicators.divergence) {
-      confidence += 0.05;
+      prob += 0.07; // +7% for divergence
     }
 
-    // Cap at reasonable level for this strategy
-    return Math.min(0.30, confidence);
+    // More extreme RSI = higher probability
+    if (indicators.rsi < 20) {
+      prob += 0.05; // Extra boost for RSI < 20
+    } else if (indicators.rsi < this.config.rsiOversoldThreshold) {
+      prob += 0.02; // Some boost for RSI < 30
+    }
+
+    // Cap at 30% (stay conservative for high-odds strategy)
+    return Math.min(0.30, prob);
+  }
+
+  /**
+   * Calculate expected value of the trade
+   *
+   * EV = (reversal_prob × profit) - ((1 - reversal_prob) × loss)
+   *
+   * Where:
+   * - profit = 1 - price (we win when price goes to $1)
+   * - loss = price (we lose our stake)
+   */
+  private calculateExpectedValue(price: number, reversalProb: number): number {
+    const profit = 1 - price;  // If we win, we get $1 - our cost
+    const loss = price;         // If we lose, we lose our stake
+
+    const ev = (reversalProb * profit) - ((1 - reversalProb) * loss);
+
+    return ev;
   }
 
   /**
@@ -180,7 +202,14 @@ export class StrategyB_SniperBot {
   /**
    * Update configuration
    */
-  updateConfig(config: Partial<SniperConfig>): void {
+  updateConfig(config: Partial<ReversalConfig>): void {
     this.config = { ...this.config, ...config };
+  }
+
+  /**
+   * Get current configuration
+   */
+  getConfig(): ReversalConfig {
+    return { ...this.config };
   }
 }

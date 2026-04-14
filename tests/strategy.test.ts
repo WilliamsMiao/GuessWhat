@@ -157,19 +157,19 @@ describe('Strategy A - Maker Bot', () => {
   });
 });
 
-describe('Strategy B - Sniper Bot', () => {
+describe('Strategy B - Sniper Bot (Reversal Strategy)', () => {
   let strategy: StrategyB_SniperBot;
 
   beforeEach(() => {
     strategy = new StrategyB_SniperBot();
   });
 
-  describe('Extreme pricing detection', () => {
-    it('should trigger on extremely low price (< 10 cents)', () => {
+  describe('Price threshold', () => {
+    it('should trigger on extremely low price (< 10 cents) with reversal signal', () => {
       const market: MarketState = {
         marketId: 'test-market',
         conditionId: 'test-condition',
-        currentPrice: 0.05, // Extremely low
+        currentPrice: 0.05, // Extremely low - odds 19:1
         orderBook: {
           bids: [{ price: 0.04, size: 10 }],
           asks: [{ price: 0.06, size: 10 }],
@@ -183,7 +183,7 @@ describe('Strategy B - Sniper Bot', () => {
 
       const indicators: TechnicalIndicators = {
         rsi: 25, // Oversold
-        momentum: 0.01, // Starting to rise
+        momentum: 0.01, // Starting to rise (reversal signal)
         divergence: false,
       };
 
@@ -195,11 +195,38 @@ describe('Strategy B - Sniper Bot', () => {
       expect(signal!.side).toBe('yes');
     });
 
-    it('should trigger on extremely high price (> 90 cents)', () => {
+    it('should NOT trigger on normal price range (no high odds)', () => {
       const market: MarketState = {
         marketId: 'test-market',
         conditionId: 'test-condition',
-        currentPrice: 0.95, // Extremely high
+        currentPrice: 0.50, // Normal price - no high odds
+        orderBook: {
+          bids: [{ price: 0.49, size: 100 }],
+          asks: [{ price: 0.51, size: 100 }],
+          marketId: 'test-market',
+          timestamp: Date.now(),
+        },
+        windowEndTime: Date.now() + 60000,
+        lastTradePrice: 0.50,
+        lastUpdateTime: Date.now(),
+      };
+
+      const indicators: TechnicalIndicators = {
+        rsi: 25,
+        momentum: 0.01,
+        divergence: false,
+      };
+
+      // Even with oversold RSI, price is not low enough for high odds
+      const signal = strategy.evaluate(market, indicators);
+      expect(signal).toBeNull();
+    });
+
+    it('should NOT trigger on extremely high price (> 90 cents)', () => {
+      const market: MarketState = {
+        marketId: 'test-market',
+        conditionId: 'test-condition',
+        currentPrice: 0.95, // Extremely high - odds are terrible
         orderBook: {
           bids: [{ price: 0.94, size: 10 }],
           asks: [{ price: 0.96, size: 10 }],
@@ -213,51 +240,22 @@ describe('Strategy B - Sniper Bot', () => {
 
       const indicators: TechnicalIndicators = {
         rsi: 75, // Overbought
-        momentum: -0.01, // Starting to fall
+        momentum: -0.01,
         divergence: false,
       };
 
-      const signal = strategy.evaluate(market, indicators);
-
-      expect(signal).not.toBeNull();
-      expect(signal!.strategy).toBe('B');
-      expect(signal!.action).toBe('sell');
-      expect(signal!.side).toBe('no');
-    });
-
-    it('should NOT trigger on normal price range', () => {
-      const market: MarketState = {
-        marketId: 'test-market',
-        conditionId: 'test-condition',
-        currentPrice: 0.50, // Normal price
-        orderBook: {
-          bids: [{ price: 0.49, size: 100 }],
-          asks: [{ price: 0.51, size: 100 }],
-          marketId: 'test-market',
-          timestamp: Date.now(),
-        },
-        windowEndTime: Date.now() + 60000,
-        lastTradePrice: 0.50,
-        lastUpdateTime: Date.now(),
-      };
-
-      const indicators: TechnicalIndicators = {
-        rsi: 50, // Neutral
-        momentum: 0,
-        divergence: false,
-      };
-
+      // No signal - we only do low-price reversal bets
       const signal = strategy.evaluate(market, indicators);
       expect(signal).toBeNull();
     });
   });
 
-  describe('RSI and divergence signals', () => {
-    it('should trigger on oversold + rising momentum', () => {
+  describe('Reversal signal detection', () => {
+    it('should trigger on RSI oversold + rising momentum', () => {
       const market: MarketState = {
         marketId: 'test-market',
         conditionId: 'test-condition',
-        currentPrice: 0.08, // Below threshold
+        currentPrice: 0.08, // Low price - high odds
         orderBook: {
           bids: [{ price: 0.07, size: 10 }],
           asks: [{ price: 0.09, size: 10 }],
@@ -270,8 +268,8 @@ describe('Strategy B - Sniper Bot', () => {
       };
 
       const indicators: TechnicalIndicators = {
-        rsi: 20, // Strongly oversold
-        momentum: 0.02, // Rising
+        rsi: 20, // Deeply oversold
+        momentum: 0.02, // Starting to rise
         divergence: false,
       };
 
@@ -283,7 +281,7 @@ describe('Strategy B - Sniper Bot', () => {
       const market: MarketState = {
         marketId: 'test-market',
         conditionId: 'test-condition',
-        currentPrice: 0.08, // Below threshold
+        currentPrice: 0.08, // Low price - high odds
         orderBook: {
           bids: [{ price: 0.07, size: 10 }],
           asks: [{ price: 0.09, size: 10 }],
@@ -296,13 +294,72 @@ describe('Strategy B - Sniper Bot', () => {
       };
 
       const indicators: TechnicalIndicators = {
-        rsi: 50, // Neutral RSI
+        rsi: 50, // Neutral RSI - but divergence present
         momentum: 0,
-        divergence: true, // But divergence present
+        divergence: true, // Strong reversal signal
       };
 
       const signal = strategy.evaluate(market, indicators);
       expect(signal).not.toBeNull();
+    });
+
+    it('should NOT trigger without reversal signal even at low price', () => {
+      const market: MarketState = {
+        marketId: 'test-market',
+        conditionId: 'test-condition',
+        currentPrice: 0.05, // Low price
+        orderBook: {
+          bids: [{ price: 0.04, size: 10 }],
+          asks: [{ price: 0.06, size: 10 }],
+          marketId: 'test-market',
+          timestamp: Date.now(),
+        },
+        windowEndTime: Date.now() + 60000,
+        lastTradePrice: 0.05,
+        lastUpdateTime: Date.now(),
+      };
+
+      const indicators: TechnicalIndicators = {
+        rsi: 50, // Neutral - no oversold
+        momentum: 0, // No momentum
+        divergence: false, // No divergence
+      };
+
+      // No reversal signal - no trade
+      const signal = strategy.evaluate(market, indicators);
+      expect(signal).toBeNull();
+    });
+  });
+
+  describe('Expected value calculation', () => {
+    it('should have positive expected value at low prices with reversal signal', () => {
+      const market: MarketState = {
+        marketId: 'test-market',
+        conditionId: 'test-condition',
+        currentPrice: 0.05, // Very low = high odds
+        orderBook: {
+          bids: [{ price: 0.04, size: 10 }],
+          asks: [{ price: 0.06, size: 10 }],
+          marketId: 'test-market',
+          timestamp: Date.now(),
+        },
+        windowEndTime: Date.now() + 60000,
+        lastTradePrice: 0.05,
+        lastUpdateTime: Date.now(),
+      };
+
+      const indicators: TechnicalIndicators = {
+        rsi: 25, // Oversold
+        momentum: 0.01, // Rising momentum
+        divergence: false,
+      };
+
+      const signal = strategy.evaluate(market, indicators);
+
+      expect(signal).not.toBeNull();
+      // At price $0.05 with ~15% reversal prob:
+      // EV = 0.15 * 0.95 - 0.85 * 0.05 = 0.1425 - 0.0425 = +$0.10
+      expect(signal!.confidence).toBeGreaterThan(0.1);
     });
   });
 
@@ -331,7 +388,7 @@ describe('Strategy B - Sniper Bot', () => {
 
       const signal = strategy.evaluate(market, indicators);
 
-      // Sniper should use minimal size (config default is 10)
+      // Sniper uses minimal size (config default is 10)
       expect(signal!.size).toBeLessThanOrEqual(10);
     });
   });
